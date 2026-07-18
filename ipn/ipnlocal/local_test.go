@@ -44,6 +44,7 @@ import (
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal/netmapcache"
 	"tailscale.com/ipn/store/mem"
+	"tailscale.com/net/dns"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
@@ -3367,7 +3368,7 @@ func TestCoveredRouteRangeNoDefault(t *testing.T) {
 
 func TestReconfigureAppConnector(t *testing.T) {
 	b := newTestBackend(t)
-	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs)
+	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs, nil)
 	if b.appConnector != nil {
 		t.Fatal("unexpected app connector")
 	}
@@ -3380,7 +3381,7 @@ func TestReconfigureAppConnector(t *testing.T) {
 		},
 		AppConnectorSet: true,
 	})
-	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs)
+	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs, nil)
 	if b.appConnector == nil {
 		t.Fatal("expected app connector")
 	}
@@ -3403,7 +3404,7 @@ func TestReconfigureAppConnector(t *testing.T) {
 
 	b.currentNode().SetNetMap(nm)
 
-	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs)
+	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs, nil)
 	b.appConnector.Wait(context.Background())
 
 	want := []string{"example.com"}
@@ -3423,12 +3424,113 @@ func TestReconfigureAppConnector(t *testing.T) {
 		},
 		AppConnectorSet: true,
 	})
-	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs)
+	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs, nil)
 	if b.appConnector != nil {
 		t.Fatal("expected no app connector")
 	}
 	if v, _ := b.hostinfo.AppConnector.Get(); v {
 		t.Fatalf("expected no app connector service")
+	}
+}
+
+func TestUpdateAppConnectorDNSHealth(t *testing.T) {
+	fqdnRoute := func(suffix string) map[dnsname.FQDN][]*dnstype.Resolver {
+		f, err := dnsname.ToFQDN(suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[dnsname.FQDN][]*dnstype.Resolver{f: {{Addr: "1.1.1.1"}}}
+	}
+
+	tests := []struct {
+		name          string
+		offering      bool // whether an app connector is configured
+		domains       []string
+		dcfg          *dns.Config
+		wantUnhealthy bool
+	}{
+		{
+			name:          "advertises domain with no upstream resolver",
+			offering:      true,
+			domains:       []string{"ifconfig.me"},
+			dcfg:          &dns.Config{AcceptDNS: true},
+			wantUnhealthy: true,
+		},
+		{
+			name:          "default resolver covers the domain",
+			offering:      true,
+			domains:       []string{"ifconfig.me"},
+			dcfg:          &dns.Config{AcceptDNS: true, DefaultResolvers: []*dnstype.Resolver{{Addr: "1.1.1.1"}}},
+			wantUnhealthy: false,
+		},
+		{
+			name:          "split route covers the domain",
+			offering:      true,
+			domains:       []string{"foo.example.com"},
+			dcfg:          &dns.Config{AcceptDNS: true, Routes: fqdnRoute("example.com")},
+			wantUnhealthy: false,
+		},
+		{
+			name:          "accept-dns off is never unhealthy",
+			offering:      true,
+			domains:       []string{"ifconfig.me"},
+			dcfg:          &dns.Config{AcceptDNS: false},
+			wantUnhealthy: false,
+		},
+		{
+			name:          "not offering an app connector",
+			offering:      false,
+			domains:       nil,
+			dcfg:          &dns.Config{AcceptDNS: true},
+			wantUnhealthy: false,
+		},
+		{
+			name:          "offering but no domains advertised",
+			offering:      true,
+			domains:       nil,
+			dcfg:          &dns.Config{AcceptDNS: true},
+			wantUnhealthy: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBackend(t)
+			b.mu.Lock()
+			if tt.offering {
+				b.appConnector = appc.NewAppConnector(appc.Config{
+					Logf:     logger.Discard,
+					EventBus: b.sys.Bus.Get(),
+				})
+			} else {
+				b.appConnector = nil
+			}
+			b.updateAppConnectorDNSHealthLocked(tt.dcfg, tt.domains)
+			b.mu.Unlock()
+
+			if got := b.health.IsUnhealthy(appConnectorNoDNSWarnable); got != tt.wantUnhealthy {
+				t.Errorf("IsUnhealthy = %v, want %v", got, tt.wantUnhealthy)
+			}
+		})
+	}
+}
+
+// TestAppConnectorDNSHealthClearedOnStop verifies the app-connector DNS warning
+// is cleared when the node transitions down, so it doesn't linger on a stopped
+// node until the next authReconfig.
+func TestAppConnectorDNSHealthClearedOnStop(t *testing.T) {
+	b := newTestBackend(t)
+	b.health.SetUnhealthy(appConnectorNoDNSWarnable, nil)
+	if !b.health.IsUnhealthy(appConnectorNoDNSWarnable) {
+		t.Fatal("precondition: warning should be set")
+	}
+
+	b.mu.Lock()
+	b.enterStateLocked(ipn.Stopped)
+	b.mu.Unlock()
+
+	if b.health.IsUnhealthy(appConnectorNoDNSWarnable) {
+		t.Error("warning should be cleared after entering Stopped")
 	}
 }
 
@@ -3455,7 +3557,7 @@ func TestBackfillAppConnectorRoutes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs)
+	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs, nil)
 
 	// Smoke check that AdvertiseRoutes doesn't have the test IP.
 	ip := netip.MustParseAddr("1.2.3.4")
@@ -3476,7 +3578,7 @@ func TestBackfillAppConnectorRoutes(t *testing.T) {
 
 	// Mimic b.authReconfigure for the app connector bits.
 	b.mu.Lock()
-	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs)
+	b.reconfigAppConnectorLocked(b.currentNode().Self(), b.pm.prefs, nil)
 	b.mu.Unlock()
 	b.readvertiseAppConnectorRoutes()
 

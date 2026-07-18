@@ -322,6 +322,9 @@ type LocalBackend struct {
 	ccGen            clientGen          // function for producing controlclient; lazily populated
 	sshServer        SSHServer          // or nil, initialized lazily.
 	appConnector     *appc.AppConnector // or nil, initialized when configured.
+	// appcDNSUnhealthy tracks whether appConnectorNoDNSWarnable is set, so its
+	// log fires only on the healthy->unhealthy edge. Guarded by mu.
+	appcDNSUnhealthy bool
 	// notifyCancel cancels notifications to the current SetNotifyCallback.
 	notifyCancel context.CancelFunc
 	cc           controlclient.Client // TODO(nickkhyl): move to nodeBackend
@@ -3313,6 +3316,18 @@ var invalidPacketFilterWarnable = health.Register(&health.Warnable{
 	Text:     health.StaticMessage("The coordination server sent an invalid packet filter permitting traffic to unlocked nodes; rejecting all packets for safety"),
 })
 
+// appConnectorNoDNSWarnable is a Warnable to warn the user that this node is an
+// app connector advertising domains it has no nameserver to resolve, so lookups
+// for those domains will fail (SERVFAIL). See tailscale/tailscale#20516.
+var appConnectorNoDNSWarnable = health.Register(&health.Warnable{
+	Code:      "app-connector-no-upstream-dns",
+	Title:     "App connector can't resolve its domains",
+	Severity:  health.SeverityMedium,
+	DependsOn: []*health.Warnable{health.NetworkStatusWarnable},
+	Text: health.StaticMessage("This app connector has no nameserver for the domains it serves, " +
+		"so lookups will fail. Add a nameserver in the admin console, or set --accept-dns=false on this node."),
+})
+
 // filterInputs holds the inputs to the packet filter.
 //
 // Any field changes or additions here should be accompanied by a change to
@@ -5908,18 +5923,26 @@ func (b *LocalBackend) blockEngineUpdatesLocked(block bool) {
 	b.blocked = block
 }
 
-// reconfigAppConnectorLocked updates the app connector state based on the
-// self node and preferences.
+// reconfigAppConnectorLocked updates the app connector state based on the self
+// node and preferences. dcfg is the DNS config about to be applied, used to
+// evaluate the app connector's DNS health (see updateAppConnectorDNSHealthLocked).
+//
 // b.mu must be held.
-func (b *LocalBackend) reconfigAppConnectorLocked(selfNode tailcfg.NodeView, prefs ipn.PrefsView) {
+func (b *LocalBackend) reconfigAppConnectorLocked(selfNode tailcfg.NodeView, prefs ipn.PrefsView, dcfg *dns.Config) {
 	if !buildfeatures.HasAppConnectors {
 		return
 	}
 	const appConnectorCapName = "tailscale.com/app-connectors"
+
+	// domains is the set of domains this node advertises as an app connector,
+	// populated below. It's read in the deferred DNS-health update, which runs
+	// on every exit path.
+	var domains []string
 	defer func() {
 		if b.hostinfo != nil {
 			b.hostinfo.AppConnector.Set(b.appConnector != nil)
 		}
+		b.updateAppConnectorDNSHealthLocked(dcfg, domains)
 	}()
 
 	// App connectors have been disabled.
@@ -5962,10 +5985,7 @@ func (b *LocalBackend) reconfigAppConnectorLocked(selfNode tailcfg.NodeView, pre
 		})
 	}
 
-	var (
-		domains []string
-		routes  []netip.Prefix
-	)
+	var routes []netip.Prefix
 	for _, attr := range attrs {
 		if slices.Contains(attr.Connectors, "*") || selfHasTag(attr.Connectors) {
 			domains = append(domains, attr.Domains...)
@@ -5977,6 +5997,62 @@ func (b *LocalBackend) reconfigAppConnectorLocked(selfNode tailcfg.NodeView, pre
 	domains = slices.Compact(domains)
 	routes = slices.Compact(routes)
 	b.appConnector.UpdateDomainsAndRoutes(domains, routes)
+}
+
+// updateAppConnectorDNSHealthLocked sets or clears appConnectorNoDNSWarnable
+// based on whether this node, acting as an app connector, has an upstream
+// nameserver for the domains it advertises. domains is the advertised set
+// computed by reconfigAppConnectorLocked and dcfg is the DNS config about to be
+// applied.
+//
+// b.mu must be held.
+func (b *LocalBackend) updateAppConnectorDNSHealthLocked(dcfg *dns.Config, domains []string) {
+	syncs.RequiresMutex(&b.mu)
+	if !buildfeatures.HasAppConnectors {
+		return
+	}
+
+	setHealthy := func() {
+		b.health.SetHealthy(appConnectorNoDNSWarnable)
+		b.appcDNSUnhealthy = false
+	}
+
+	// Not offering an app connector, or nothing to resolve: nothing to warn about.
+	if b.appConnector == nil || len(domains) == 0 {
+		setHealthy()
+		return
+	}
+	// With accept-DNS off we can't judge resolvability from dcfg (the OS
+	// resolver is used instead), so don't risk a false positive.
+	if dcfg == nil || !dcfg.AcceptDNS {
+		setHealthy()
+		return
+	}
+
+	var uncovered []string
+	for _, d := range domains {
+		fqdn, err := dnsname.ToFQDN(d)
+		if err != nil {
+			continue
+		}
+		if !dcfg.HasUpstreamResolverForName(fqdn) {
+			uncovered = append(uncovered, d)
+		}
+	}
+	if len(uncovered) == 0 {
+		setHealthy()
+		return
+	}
+	// Log the specific domains, edge-triggered on the healthy->unhealthy
+	// transition so a steadily-misconfigured connector doesn't spew this on
+	// every reconfig. This is the durable breadcrumb (grep-able, present in
+	// bugreports) that points at the connector when the symptom shows up
+	// hops away as a client-side SERVFAIL; see tailscale/tailscale#20467.
+	if !b.appcDNSUnhealthy {
+		b.logf("appc: no upstream DNS resolver for advertised domains %v; lookups will SERVFAIL. Set a global nameserver in the admin console or --accept-dns=false on this node.", uncovered)
+	}
+	b.health.SetUnhealthy(appConnectorNoDNSWarnable, nil)
+	b.appcDNSUnhealthy = true
 }
 
 func (b *LocalBackend) readvertiseAppConnectorRoutes() {
@@ -6067,7 +6143,7 @@ func (b *LocalBackend) authReconfigLocked() {
 	dohURL, dohURLOK := cn.exitNodeCanProxyDNS(prefs.ExitNodeID())
 	dcfg := cn.dnsConfigForNetmap(prefs, b.keyExpired, cmp.Or(b.goos, runtime.GOOS))
 	// If the current node is an app connector, ensure the app connector machine is started
-	b.reconfigAppConnectorLocked(nm.SelfNode, prefs)
+	b.reconfigAppConnectorLocked(nm.SelfNode, prefs, dcfg)
 
 	if !prefs.WantRunning() {
 		b.logf("[v1] authReconfig: skipping because !WantRunning.")
@@ -6782,6 +6858,11 @@ func (b *LocalBackend) enterStateLocked(newState ipn.State) {
 		if err != nil {
 			b.logf("Reconfig(down): %v", err)
 		}
+		// DNS was just torn down; a stopped node serves no app-connector DNS,
+		// so clear any stale app-connector DNS health warning. It's recomputed
+		// on the way back up via authReconfigLocked.
+		b.health.SetHealthy(appConnectorNoDNSWarnable)
+		b.appcDNSUnhealthy = false
 
 		if newState == ipn.Stopped && authURL == "" {
 			feature.SystemdStatus("Stopped; run 'tailscale up' to log in")

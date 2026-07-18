@@ -165,6 +165,14 @@ func (c Config) hasDefaultResolvers() bool {
 	return len(c.DefaultResolvers) > 0
 }
 
+// HasUpstreamResolverForName reports whether c would forward queries for host
+// to some upstream resolver: either a specific split-DNS route whose suffix
+// contains host, or the DefaultResolvers catch-all. If it returns false, a
+// query for host has no upstream and will return SERVFAIL.
+func (c Config) HasUpstreamResolverForName(host dnsname.FQDN) bool {
+	return c.hasDefaultResolvers() || c.hasSplitDNSRouteForHost(host)
+}
+
 // singleResolverSet returns the resolvers used by c.Routes if all
 // routes use the same resolvers, or nil if multiple sets of resolvers
 // are specified.
